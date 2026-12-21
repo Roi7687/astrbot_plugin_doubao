@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+/auth_state.json
+/conversations.json
+/qrcode.png
+/doubao_tmp/
+/data/
+/tests/captured_login_qr.png
+/tests/login_qr_scan.png
+/tests/login_live_ready.txt
+/tests/login_live_status.json
