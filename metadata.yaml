@@ -1,7 +1,7 @@
 name: astrbot_plugin_doubao
 display_name: 豆包搜索
 desc: 自动化操控豆包网页端（doubao.com/chat）的联网问答插件：多会话、图文/引用消息、可选扫码登录。
-version: v0.1.0
+version: v0.1.1
 author: Roi（参考原 AI搜索插件） / 豆包适配
 repo: https://github.com/Roi7687/astrbot_plugin_doubao
 astrbot_version: ">=4.5.0"

@@ -203,9 +203,11 @@ class DoubaoSessionCore:
             return conv
 
     async def destroy_conversation(self, local_id: int) -> bool:
-        """空闲超时后移除本地会话记录（不请求豆包删除云端历史）。
+        """空闲超时后删除豆包服务器端会话，并移除本地会话记录。
 
         锁内二次校验真实空闲时间；若等待锁期间有新活动则放弃销毁。
+        服务端删除为 best effort（走豆包网页的侧栏「更多 → 删除」）；
+        即使页面改版/网络失败也会移除本地记录，避免过期会话继续占用 id。
         全部会话销毁后 id 计数归 1。返回是否真的移除了记录。
         """
         async with self.lock:
@@ -214,6 +216,7 @@ class DoubaoSessionCore:
                 return False
             if time.time() - conv.last_active < IDLE_TIMEOUT_SECONDS:
                 return False
+            await self._delete_session_best_effort(conv)
             del self.conversations[local_id]
             if self.current_id == local_id:
                 self.current_id = None
@@ -221,7 +224,7 @@ class DoubaoSessionCore:
                 self.next_id = 1
             self._save_conversations()
             logger.info(
-                f"⏳ [DB] 会话 #{local_id} 空闲超时，已移除本地会话记录（豆包历史记录保留在网页端）。"
+                f"⏳ [DB] 会话 #{local_id} 空闲超时，已删除并移除记录。"
             )
             return True
 
@@ -512,26 +515,50 @@ class DoubaoSessionCore:
             return ""
 
     async def _dismiss_popups(self):
-        """关闭活动/下载推广弹窗（aria-label=关闭）；不碰登录弹窗。"""
-        for _ in range(3):
-            closed = False
+        """关闭下载电脑版/活动等推广弹窗，不关闭登录弹窗。
+
+        2026-12 起登录态首页会延迟弹出「下载电脑版 · 使用完整功能」的模态
+        对话框（带全屏遮罩，里面有一张 444×560 的 IMG）。它可能恰好在点击
+        输入框或打字之后才出现，覆盖住输入框，导致后续 humanize 的点击/
+        Enter 报 ``pointer_events check: element is covered by <IMG>``。
+
+        这里直接遍历可见的 ``[role=dialog]``：跳过登录弹窗；其它推广弹窗
+        点其中的 aria-label=关闭 或「下次提醒我」等关闭按钮。用 DOM click
+        而不是 Playwright click，以免动画期间的 pointer-events 检查卡住。
+        """
+        for _ in range(4):
             try:
-                closers = self.page.locator("button[aria-label='关闭']")
-                n = await closers.count()
-                for i in range(min(n, 8)):
-                    el = closers.nth(i)
-                    try:
-                        if await el.is_visible():
-                            await el.click(timeout=3000)
-                            closed = True
-                            await asyncio.sleep(0.5)
-                            break
-                    except Exception:
-                        continue
-            except Exception:
+                clicked = await self.page.evaluate(
+                    """() => {
+                        const vis = el => {
+                            const s=getComputedStyle(el), r=el.getBoundingClientRect();
+                            return s.display!=='none' && s.visibility!=='hidden' && r.width>1 && r.height>1;
+                        };
+                        const loginMarkers = ['登录以解锁更多功能','手机号登录','抖音一键登录','飞书一键登录','打开 豆包/飞书 App 扫码登录'];
+                        const dialogs = [...document.querySelectorAll('[role="dialog"],[aria-modal="true"]')].filter(vis);
+                        for (const d of dialogs) {
+                            const text = d.innerText || '';
+                            if (loginMarkers.some(m => text.includes(m))) continue;
+                            const closers = [...d.querySelectorAll('button[aria-label="关闭"],[role="button"][aria-label="关闭"]')].filter(vis);
+                            if (closers.length) {
+                                closers[closers.length - 1].click();
+                                return true;
+                            }
+                            const alt = [...d.querySelectorAll('button,[role="button"]')].filter(vis).find(e => {
+                                const t = (e.innerText || '').trim();
+                                return ['下次提醒我','关闭','我知道了','暂不需要'].includes(t);
+                            });
+                            if (alt) { alt.click(); return true; }
+                        }
+                        return false;
+                    }"""
+                )
+            except Exception as e:
+                logger.debug(f"[DB] 关闭推广弹窗时页面读取失败: {e}")
                 break
-            if not closed:
+            if not clicked:
                 break
+            await asyncio.sleep(0.45)
 
     async def _locate_composer(self, timeout: float = 20.0):
         """轮询定位一个**稳定可见**的豆包输入框。找不到时附当前页面片段。
@@ -689,6 +716,7 @@ class DoubaoSessionCore:
         """
         last_error = None
         for attempt in range(3):
+            await self._dismiss_popups()
             try:
                 composer = await self._locate_composer(timeout=20 if attempt == 0 else 8)
                 try:
@@ -697,7 +725,9 @@ class DoubaoSessionCore:
                 except Exception as e:
                     last_error = e
                     logger.debug(f"[DB] 输入框点击失败（第 {attempt + 1} 次）：{e}")
-                await asyncio.sleep(0.5)
+                # 可能是打字/点击后面才弹出的推广弹窗挡住了输入框：先清掉再试
+                await self._dismiss_popups()
+                await asyncio.sleep(0.4)
                 composer = await self._locate_composer(timeout=8)
                 focused = await composer.evaluate(
                     """(el) => {
@@ -721,9 +751,23 @@ class DoubaoSessionCore:
         await asyncio.sleep(0.25)
         await self._insert_text(composer, text)
         await asyncio.sleep(0.3)
-        await composer.press("Enter")
+        # 推广弹窗可能在输入期间才延迟出现并盖住输入框。发送前再清一次，
+        # 然后用 page.keyboard.press（不再用 locator.press —— humanize 的
+        # locator.press 会先对输入框做 pointer-events 点击检查，被弹窗遮挡
+        # 时直接抛 ElementNotReceivingEventsError）。
+        await self._dismiss_popups()
+        await self._focus_composer()
+        composer = await self._locate_composer(timeout=10)
+        try:
+            await composer.evaluate("el => el.focus()")
+        except Exception:
+            await asyncio.sleep(0.4)
+            composer = await self._locate_composer(timeout=10)
+            await composer.evaluate("el => el.focus()")
+        await self.page.keyboard.press("Enter")
         if not await self._wait_composer_cleared(8):
             logger.info("[DB] Enter 后输入框未清空，尝试点击「发送」按钮...")
+            await self._dismiss_popups()
             await self._click_send_button()
             if not await self._wait_composer_cleared(8):
                 kind, _detail = await self._read_ui_gate()
@@ -1035,6 +1079,119 @@ class DoubaoSessionCore:
                 err or "图片上传未完成或缩略图未出现（可能格式不受支持或网络较慢），请稍后重试。"
             )
         logger.info("✅ [DB] 图片已上传，开始输入问题...")
+
+    # ───────────────────────── 服务端会话删除 ─────────────────────────
+
+    async def _delete_session_best_effort(self, conv: Conversation) -> bool:
+        """通过豆包侧栏 UI 删除服务器端会话（best effort）。
+
+        2026-12 实测：豆包侧栏会话条目为
+        ``[data-testid="conversation-list-v2-item"][data-conversation-id="<id>"]``。
+        悬停后点 ``chat_list_item_more_button``（更多）→ 菜单「删除」→
+        确认框「确定删除对话？」里的「删除」。网页随后会发
+        ``POST /im/conversation/batch_del_user_conv``，请求体
+        ``cmd: 4171`` 且 ``conversation_id: ["<id>"]``。
+
+        该接口的 query 带 a_bogus 等浏览器侧签名，直接用 httpx 拼请求容易
+        失效；因此按用户真实操作路径点 UI，让页面自己签名并发请求。
+        删除失败只记录 warning，不影响本地清理。
+        """
+        sid = conv.session_id or extract_chat_id(conv.url)
+        if not sid or not self.page:
+            return False
+        try:
+            logger.info(f"🗑 [DB] 正在删除豆包服务器端会话 {sid} ...")
+            await self.page.goto(DOUBAO_BASE, wait_until="domcontentloaded", timeout=60000)
+            # 登录态首页会延迟弹出「下载电脑版」模态；等它出现后清掉，避免遮挡侧栏操作。
+            for _ in range(8):
+                await self._dismiss_popups()
+                await asyncio.sleep(0.7)
+            item = self.page.locator(
+                f'[data-testid="conversation-list-v2-item"][data-conversation-id="{sid}"]'
+            )
+            # 等侧栏会话列表加载
+            deadline = time.time() + 15
+            count = 0
+            while time.time() < deadline:
+                try:
+                    count = await item.count()
+                except Exception:
+                    count = 0
+                if count:
+                    break
+                await asyncio.sleep(0.5)
+            if not count:
+                logger.warning(
+                    f"⚠️ [DB] 豆包侧栏未找到会话 {sid}，跳过服务端删除（可能不在最近列表或已不存在）。"
+                )
+                return False
+
+            for attempt in range(2):
+                await self._dismiss_popups()
+                try:
+                    await item.first.scroll_into_view_if_needed(timeout=4000)
+                    await item.first.hover(timeout=5000)
+                    await asyncio.sleep(0.25)
+                    more = item.first.locator('[data-testid="chat_list_item_more_button"]')
+                    await more.first.click(timeout=5000)
+                    await asyncio.sleep(0.5)
+                except Exception as e:
+                    logger.debug(f"[DB] 打开会话操作菜单失败（第 {attempt + 1} 次）: {e}")
+                    await asyncio.sleep(0.7)
+                    continue
+
+                clicked = await self.page.evaluate(
+                    """() => {
+                        const vis = el => { const s=getComputedStyle(el), r=el.getBoundingClientRect(); return s.display!=='none' && s.visibility!=='hidden' && r.width>1 && r.height>1; };
+                        const menus = [...document.querySelectorAll('[role="menu"]')].filter(vis);
+                        for (const menu of menus) {
+                            const leaves = [...menu.querySelectorAll('*')].filter(e => e.children.length === 0 && (e.innerText || '').trim() === '删除');
+                            if (leaves.length) { leaves[0].click(); return true; }
+                        }
+                        return false;
+                    }"""
+                )
+                if not clicked:
+                    logger.debug(f"[DB] 会话菜单里未找到「删除」项（第 {attempt + 1} 次）。")
+                    await asyncio.sleep(0.7)
+                    continue
+                await asyncio.sleep(0.6)
+                confirmed = await self.page.evaluate(
+                    """() => {
+                        const vis = el => { const s=getComputedStyle(el), r=el.getBoundingClientRect(); return s.display!=='none' && s.visibility!=='hidden' && r.width>1 && r.height>1; };
+                        const dialogs = [...document.querySelectorAll('[role="dialog"],[aria-modal="true"]')].filter(vis);
+                        for (const d of dialogs) {
+                            if (!(d.innerText || '').includes('删除')) continue;
+                            const buttons = [...d.querySelectorAll('button,[role="button"]')].filter(vis);
+                            const b = buttons.find(e => ['删除', '确认删除', '确定删除'].includes((e.innerText || '').trim()));
+                            if (b) { b.click(); return true; }
+                        }
+                        return false;
+                    }"""
+                )
+                if not confirmed:
+                    logger.debug(f"[DB] 未找到删除确认按钮（第 {attempt + 1} 次）。")
+                    await asyncio.sleep(0.7)
+                    # 尝试关掉可能残留的菜单/确认框后再重试
+                    await self.page.keyboard.press("Escape")
+                    await asyncio.sleep(0.5)
+                    continue
+                # 等服务端响应并让侧栏移除条目
+                for _ in range(12):
+                    await asyncio.sleep(0.25)
+                    try:
+                        if await item.count() == 0:
+                            logger.info(f"🗑 [DB] 已删除服务器端会话 {sid}。")
+                            return True
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.5)
+
+            logger.warning(f"⚠️ [DB] 服务器端会话 {sid} 删除未确认成功（仍会移除本地记录）。")
+            return False
+        except Exception as e:
+            logger.warning(f"⚠️ [DB] 删除服务器端会话 {sid} 失败（仍会移除本地记录）: {e}")
+            return False
 
     # ───────────────────────── 登录态文件 ─────────────────────────
 

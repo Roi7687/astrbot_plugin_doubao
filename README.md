@@ -24,7 +24,7 @@
 - **@ 即问**：群聊 @机器人 或私聊发文字/图片/引用消息自动向豆包提问；也可用 `/db <问题>`。
 - **图文同会话**：文字与图片在同一当前会话中上传；只发图不写字时用默认图片提示词。
 - **引用/卡片/合并转发**：沿用参考插件的纯函数解析——引用文本与图片一起进 prompt，QQ 小程序/音乐卡片压成简洁描述并可上传封面，合并转发整理成「谁说了什么」清单。
-- **多会话 + 本地 id**：`/db new`、`/db list`、`/db switch <id>`；`conversations.json` 持久化，空闲 300 秒后静默移除本地记录（不删除豆包云端历史）。
+- **多会话 + 本地 id**：`/db new`、`/db list`、`/db switch <id>`；`conversations.json` 持久化，空闲 300 秒后静默删除豆包服务端会话并移除本地记录；重启/重载后会为恢复的会话补上清理计时器。
 - **SSE 级回复解析**：直接读取浏览器实际的 `/chat/completion` 流，处理 `STREAM_MSG_NOTIFY` + `STREAM_CHUNK`/`CHUNK_DELTA`、累计式分块去重、排除私密思考块，以 `SSE_REPLY_END` 判断完整结束；把 `710022002` / `710022004` / `710020702` 转为可操作提示。
 - **图片格式适配**：豆包 accept 图片扩展名只有 `.png/.jpg/.jpeg/.webp`；gif/bmp 等自动经 Pillow 重编码为 PNG，`.img` 等按魔数补正确扩展名。
 - **防刷屏/防误触**：自动忽略机器人自身消息、其他指令消息；图片上传失败、页面改版等都有清楚的中文错误提示。
@@ -91,7 +91,7 @@
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `AUTO_TRIGGER` | `True` | 是否自动响应 @/私聊（与原 AI搜索插件同时启用时注意二选一） |
-| `IDLE_TIMEOUT_SECONDS` | `300` | 会话空闲后静默移除本地记录 |
+| `IDLE_TIMEOUT_SECONDS` | `300` | 会话空闲后静默删除豆包服务端会话并移除本地记录 |
 | `MAX_IMAGE_BYTES` | `8MB` | 单图超限时尝试压缩（Pillow 1024px / JPEG q70） |
 | `REPLY_TIMEOUT_SECONDS` | `300` | 等待回复流结束上限 |
 | `COMPLETION_APPEAR_TIMEOUT_SECONDS` | `25` | 发出后多久没看到 `/chat/completion` 就判断被登录/风控/改版拦截 |
@@ -134,7 +134,8 @@ astrbot_plugin_doubao/
 - **为什么用 SSE 而不是 DOM 取答案**：豆包助手消息的 class 名随前端构建变化，匿名报错时甚至没有回答节点；而浏览器 `/chat/completion` 的 SSE 有固定的 `event:`、业务错误码和 `SSE_REPLY_END`，成功时可直接拼出完整 Markdown 文本。即使网页 CSS 改版，取答复这条主链路也更稳。
 - **`SSE_REPLY_END` 才算完成**：只看到一部分文字就断流的流视为不完整，直接报错不返回半截；`STREAM_ERROR` 优先展示 `710022002`/`710022004` 这类有信息量的业务错误，`710020702` 这类重放 system error 放在后面。
 - **登录状态可选**：没有 `auth_state.json` 不报错、不阻拦；存在时作为 Playwright `storage_state` 加载。`/db登录` 完成后关闭主浏览器内核，让新凭证在下次请求生效。
-- **空闲清理只清本地元数据**：豆包服务端删除会话的接口没有可靠公开约定，本插件不尝试隐藏删除云端历史。
+- **空闲清理会删除服务端会话**：到期后通过豆包侧栏「更多 → 删除 → 确认」完成真实删除，页面会发出自己的签名请求 `/im/conversation/batch_del_user_conv`；若页面改版或网络失败则记录 warning 并仍移除本地记录。
+- **自动关闭延迟推广弹窗**：登录态首页会延迟出现「下载电脑版」模态，遮挡输入框会导致点击/Enter 报 `pointer_events check: element is covered by <IMG>`；现在每次聚焦、发送前都会识别并关闭这类非登录弹窗，发送用 `page.keyboard.press` 避免被遮挡元素的点击检查卡住。
 
 ## 🧪 测试
 

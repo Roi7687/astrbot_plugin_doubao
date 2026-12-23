@@ -75,6 +75,27 @@ class DoubaoSearchPlugin(Star):
         super().__init__(context)
         self.session = DoubaoSessionCore()
         self._timer_tasks: dict[int, asyncio.Task] = {}   # local_id -> 空闲计时任务
+        # 插件重载/重启时，conversations.json 里的旧会话原本没有计时器，
+        # 会一直留在豆包侧栏。若当前已有运行中的事件循环，立刻为它们补上清理计时。
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self._restore_loaded_idle_timers()
+
+    @filter.on_astrbot_loaded()
+    async def _on_astrbot_loaded_restore_timers(self):
+        """AstrBot 完全启动后，为从磁盘恢复的会话补上空闲清理计时器。"""
+        self._restore_loaded_idle_timers()
+
+    def _restore_loaded_idle_timers(self):
+        for local_id in list(self.session.conversations):
+            task = self._timer_tasks.get(local_id)
+            if task and not task.done():
+                continue
+            self._arm_idle_timer(local_id)
+            logger.info(f"⏳ [DB] 已为载入的会话 #{local_id} 恢复空闲清理计时器。")
 
     async def terminate(self):
         """插件禁用/重载时清理：取消空闲计时器 + 关闭浏览器内核。
@@ -704,6 +725,7 @@ class DoubaoSearchPlugin(Star):
                     if task and not task.done():
                         task.cancel()
                 self._timer_tasks.clear()
+                self._restore_loaded_idle_timers()
                 yield event.plain_result(
                     "✅ 扫码成功！登录凭证已保存。\n👉 请重新发送问题；旧的匿名会话会自动重建。"
                 )

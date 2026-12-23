@@ -21,6 +21,7 @@ class FakeCore(sc.DoubaoSessionCore):
         self._new_counter = 0
         self.fail_ids = set(fail_ids)
         self.uploaded_paths = []
+        self.deleted_ids = []
         super().__init__()
         self.page = types.SimpleNamespace(url="https://www.doubao.com/chat/")
 
@@ -41,6 +42,10 @@ class FakeCore(sc.DoubaoSessionCore):
 
     async def _upload_images(self, paths):
         self.uploaded_paths = list(paths)
+
+    async def _delete_session_best_effort(self, conv):
+        self.deleted_ids.append(conv.local_id)
+        return True
 
 
 def load_json():
@@ -98,8 +103,10 @@ async def main():
         core2.conversations[2].last_active = time.time() - sc.IDLE_TIMEOUT_SECONDS - 10
         check(await core2.destroy_conversation(2) is True, "空闲会话应销毁")
         check(2 not in core2.conversations and core2.current_id == 1, "销毁后记录/current")
+        check(2 in core2.deleted_ids, "空闲会话应调用服务端删除")
         core2.conversations[1].last_active = time.time() - sc.IDLE_TIMEOUT_SECONDS - 10
         check(await core2.destroy_conversation(1) is True, "销毁当前会话")
+        check(1 in core2.deleted_ids, "当前空闲会话也应调用服务端删除")
         check(core2.conversations == {} and core2.current_id is None and core2.next_id == 1, "全部销毁归 1")
         saved = load_json()
         check(saved["conversations"] == {} and saved["next_id"] == 1, "销毁后落盘")
