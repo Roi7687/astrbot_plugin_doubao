@@ -214,7 +214,8 @@ class DoubaoSessionCore:
             conv = self.conversations.get(local_id)
             if not conv or conv.destroyed:
                 return False
-            if time.time() - conv.last_active < IDLE_TIMEOUT_SECONDS:
+            # 容忍计时器刚睡满 300 秒时几毫秒的调度误差（与 main._idle_waiter 的 -1 秒一致）
+            if time.time() - conv.last_active < IDLE_TIMEOUT_SECONDS - 1:
                 return False
             await self._delete_session_best_effort(conv)
             del self.conversations[local_id]
@@ -1097,9 +1098,15 @@ class DoubaoSessionCore:
         删除失败只记录 warning，不影响本地清理。
         """
         sid = conv.session_id or extract_chat_id(conv.url)
-        if not sid or not self.page:
+        if not sid:
             return False
         try:
+            # 插件刚重启/重载时空闲计时器可能立刻触发，此时浏览器尚未初始化；
+            # 为真正删除服务端会话，需要按需启动浏览器（有登录态会自动加载）。
+            if not self.is_browser_alive() or not self.page:
+                await self._init_browser()
+            if not self.page:
+                return False
             logger.info(f"🗑 [DB] 正在删除豆包服务器端会话 {sid} ...")
             await self.page.goto(DOUBAO_BASE, wait_until="domcontentloaded", timeout=60000)
             # 登录态首页会延迟弹出「下载电脑版」模态；等它出现后清掉，避免遮挡侧栏操作。

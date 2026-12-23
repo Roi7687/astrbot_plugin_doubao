@@ -416,16 +416,26 @@ class DoubaoSearchPlugin(Star):
         destroy_conversation 内部还有锁内权威校验兜底，杜绝「对话中被销毁」。
         """
         try:
-            await asyncio.sleep(IDLE_TIMEOUT_SECONDS)
             conv = self.session.get_conversation(local_id)
             if not conv or conv.destroyed:
                 return  # 会话已不存在（被销毁或记录被移除）
+            # 从真实 last_active 计算剩余空闲时间：插件重载/启动后恢复出来的
+            # 旧会话若已过期会立即清理，未到期也只补睡剩余时间（不再多等 5 分钟）。
+            remaining = IDLE_TIMEOUT_SECONDS - (time.time() - conv.last_active)
+            if remaining > 0:
+                await asyncio.sleep(remaining + 0.25)
+            conv = self.session.get_conversation(local_id)
+            if not conv or conv.destroyed:
+                return
             if time.time() - conv.last_active < IDLE_TIMEOUT_SECONDS - 1:
                 # sleep 期间有新活动：重新计时，不销毁
                 self._arm_idle_timer(local_id)
                 return
             logger.info(f"⏳ [DB] 会话 #{local_id} 空闲超时，静默销毁。")
-            await self.session.destroy_conversation(local_id)
+            destroyed = await self.session.destroy_conversation(local_id)
+            if not destroyed and self.session.get_conversation(local_id) is not None:
+                # 罕见竞态（刚好差一点没到阈值/等待锁期间有新活动）：重新挂表
+                self._arm_idle_timer(local_id)
         except asyncio.CancelledError:
             pass
 
